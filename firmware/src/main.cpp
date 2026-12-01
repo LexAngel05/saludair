@@ -11,6 +11,7 @@
 // Debug/log lines are prefixed with '#' so the dashboard (and the contract's
 // own rule) ignores them as invalid lines instead of garbage data.
 
+#ifndef CONTINUITY_TEST  // the whole firmware; see continuity_test.cpp for the tester build
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 
@@ -23,7 +24,7 @@ static const float CAUTION_THRESHOLD  = 15.0f; // keep in sync with src/config/d
 static const float ELEVATED_THRESHOLD = 35.0f;
 
 // ---- Sensor presence flags (flip when wiring real hardware) ---------------
-#define HAS_PMS5003      0  // 1 once the real sensor is wired to UART2
+#define HAS_PMS5003      1  // 1 once the real sensor is wired to UART2
 #define HAS_RH_SENSOR    0  // 1 once a temp/humidity sensor is wired
 #define HAS_BATTERY_ADC  0  // 1 once the voltage divider is wired to GPIO34
 
@@ -67,11 +68,85 @@ static float randf(float lo, float hi) {
   return lo + (hi - lo) * (esp_random() / (float)UINT32_MAX);
 }
 
+#if HAS_PMS5003
+// ---- Real PMS5003 on UART2 (9600 8N1) -----------------------------------
+// Wiring (docs/wiring): sensor TX -> GPIO32, sensor RX -> GPIO33. If no byte
+// arrives on GPIO32 we swap the pins once, so a crossed TX/RX pair still works.
+static const int PMS_PIN_A = 32;
+static const int PMS_PIN_B = 33;
+static const uint32_t PMS_STALE_MS = 5000;   // no valid frame for this long -> no data
+static const uint32_t PMS_SWAP_AFTER_MS = 4000;
+
+static int pmsRxPin = PMS_PIN_A, pmsTxPin = PMS_PIN_B;
+static PmSample pmsLatest = {0, 0, 0};
+static uint32_t pmsLatestAtMs = 0;
+static bool pmsHaveSample = false;
+static uint32_t pmsBytes = 0, pmsFramesOk = 0, pmsChecksumErrors = 0;
+static uint32_t pmsBeganAtMs = 0;
+static bool pmsSwapped = false;
+
+static void pmsBegin() {
+  Serial2.end();
+  Serial2.begin(9600, SERIAL_8N1, pmsRxPin, pmsTxPin);
+  pmsBeganAtMs = millis();
+  Serial.printf("#pms: UART2 RX=GPIO%d TX=GPIO%d\n", pmsRxPin, pmsTxPin);
+}
+
+// Frame: 0x42 0x4D, len(2)=28, 13 data words, checksum(2) = sum of bytes 0..29.
+// Atmospheric PM1/PM2.5/PM10 are data words 4..6 (bytes 10..15).
+static void pmsPoll() {
+  static uint8_t buf[32];
+  static int pos = 0;
+  while (Serial2.available()) {
+    uint8_t b = (uint8_t)Serial2.read();
+    pmsBytes++;
+    if (pos == 0 && b != 0x42) continue;
+    if (pos == 1 && b != 0x4D) { pos = (b == 0x42) ? 1 : 0; continue; }
+    buf[pos++] = b;
+    if (pos < 32) continue;
+    pos = 0;
+    uint16_t sum = 0;
+    for (int k = 0; k < 30; k++) sum += buf[k];
+    uint16_t check = ((uint16_t)buf[30] << 8) | buf[31];
+    uint16_t frameLen = ((uint16_t)buf[2] << 8) | buf[3];
+    if (frameLen != 28 || sum != check) { pmsChecksumErrors++; continue; }
+    pmsLatest.pm1  = ((uint16_t)buf[10] << 8) | buf[11];
+    pmsLatest.pm25 = ((uint16_t)buf[12] << 8) | buf[13];
+    pmsLatest.pm10 = ((uint16_t)buf[14] << 8) | buf[15];
+    pmsLatestAtMs = millis();
+    pmsHaveSample = true;
+    pmsFramesOk++;
+#ifdef PMS_RAW_DEBUG
+    if (pmsFramesOk % 5 == 1) {
+      uint16_t cf1 = ((uint16_t)buf[4] << 8) | buf[5];
+      uint16_t cf25 = ((uint16_t)buf[6] << 8) | buf[7];
+      uint16_t cf10 = ((uint16_t)buf[8] << 8) | buf[9];
+      uint16_t cnt03 = ((uint16_t)buf[16] << 8) | buf[17];
+      Serial.printf("#pms-raw: cf1=%u cf25=%u cf10=%u atm1=%.0f atm25=%.0f atm10=%.0f cnt0.3um=%u\n", cf1, cf25, cf10,
+                    pmsLatest.pm1, pmsLatest.pm25, pmsLatest.pm10, cnt03);
+    }
+#endif
+  }
+  // No valid frame yet: maybe TX/RX are crossed (a stray noise byte at power-up
+  // doesn't count). Alternate the pins until frames arrive.
+  if (pmsFramesOk == 0 && millis() - pmsBeganAtMs > PMS_SWAP_AFTER_MS) {
+    pmsSwapped = !pmsSwapped;
+    pmsRxPin = pmsSwapped ? PMS_PIN_B : PMS_PIN_A;
+    pmsTxPin = pmsSwapped ? PMS_PIN_A : PMS_PIN_B;
+    Serial.println("#pms: no valid frame yet, swapping RX/TX pins");
+    pmsBegin();
+  }
+}
+
+static bool pmsFresh() {
+  return pmsHaveSample && millis() - pmsLatestAtMs <= PMS_STALE_MS;
+}
+#endif
+
 static PmSample readPm() {
 #if HAS_PMS5003
-  // TODO: read a real PMS5003 frame from UART2 and return its atmospheric
-  // pm1/pm25/pm10 fields (bytes 10-15 of the frame) instead of simulating.
-#endif
+  return pmsLatest;
+#else
 
   uint32_t now = millis();
 
@@ -98,6 +173,7 @@ static PmSample readPm() {
   s.pm1  = pm25 * randf(0.55f, 0.70f);
   s.pm10 = pm25 * randf(1.15f, 1.40f) + randf(0, 3.0f);
   return s;
+#endif
 }
 
 // ---- 10-reading moving average (drives the LED, per contract §3) ------
@@ -159,6 +235,7 @@ void setup() {
   Serial.printf("#boot: device name = %s\n", deviceName);
 #if HAS_PMS5003
   Serial.println("#boot: PMS5003 = real sensor (UART2)");
+  pmsBegin();
 #else
   Serial.println("#boot: PMS5003 = EMULATED (no sensor wired yet)");
 #endif
@@ -190,6 +267,9 @@ void setup() {
 
 void loop() {
   static uint32_t next = 0;
+#if HAS_PMS5003
+  pmsPoll();
+#endif
   uint32_t now = millis();
   if (now < next) {
     // Keep the status LED responsive between packets.
@@ -197,6 +277,22 @@ void loop() {
     return;
   }
   next = now + INTERVAL_MS;
+
+#if HAS_PMS5003
+  // Diagnostics every ~10 s: bytes=0 means nothing arrives (wiring / power);
+  // bytes>0 but ok=0 means noise or wrong baud.
+  static uint32_t diagTick = 0;
+  if (++diagTick % 5 == 0) {
+    Serial.printf("#pms: bytes=%lu ok=%lu bad=%lu rx=GPIO%d\n", (unsigned long)pmsBytes,
+                  (unsigned long)pmsFramesOk, (unsigned long)pmsChecksumErrors, pmsRxPin);
+  }
+  if (!pmsFresh()) {
+    // No valid reading: send nothing, so the dashboard shows "Lectura desactualizada"
+    // instead of fake zeros.
+    Serial.println("#pms: waiting for sensor data");
+    return;
+  }
+#endif
 
   PmSample s = readPm();
   float avg = pushAndAverage(s.pm25);
@@ -225,3 +321,4 @@ void loop() {
     txChar->notify();
   }
 }
+#endif  // CONTINUITY_TEST

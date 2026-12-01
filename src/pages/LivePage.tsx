@@ -9,6 +9,7 @@ import { Icon } from '../components/icons';
 import { LevelBadge } from '../components/LevelBadge';
 import { LevelScale } from '../components/LevelScale';
 import { PageHeader } from '../components/PageHeader';
+import { SimDataBanner } from '../components/SimDataBanner';
 import { StatusBar } from '../components/StatusBar';
 import { Card, Chip, EmptyState, Eyebrow, StatTile } from '../components/ui';
 import { es } from '../i18n/es';
@@ -61,6 +62,8 @@ export function LivePage() {
       </PageHeader>
 
       <div className="space-y-4">
+        {live.kind === 'simulator' && <SimDataBanner />}
+
         {live.banner && <AlertBanner banner={live.banner} onDismiss={() => liveStore.dismissBanner()} />}
 
         {live.unknownVersion && (

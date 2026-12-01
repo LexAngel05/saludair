@@ -109,6 +109,8 @@ export const es = {
       reinicio: 'Reinicio',
     },
     simulatedTime: 'Tiempo simulado',
+    bannerTitle: 'DATOS SIMULADOS',
+    bannerBody: 'Esto NO es el sensor real. El dashboard está usando el Simulador, no el ESP32.',
   },
   tags: {
     interior: 'Interior',
